@@ -1,8 +1,5 @@
-name: build-plugin-host
+name: build-my-server
 on:
-  push:
-    branches:
-      - claude/project-thread-le6qa9
   workflow_dispatch:
     inputs:
       branch:
