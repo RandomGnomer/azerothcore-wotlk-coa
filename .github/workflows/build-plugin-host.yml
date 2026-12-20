@@ -594,7 +594,7 @@ jobs:
       - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:
-          name: coa-server-binaries
+          name: coa-server-binaries-${{ github.run_number }}
           path: |
             ${{ env.BIN_DIR }}/worldserver.exe
             ${{ env.BIN_DIR }}/authserver.exe
