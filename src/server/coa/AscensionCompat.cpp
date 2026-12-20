@@ -1219,15 +1219,26 @@ public:
         return instance;
     }
 
+    static ProgressionTables& ProgressionTablesStorage()
+    {
+        static ProgressionTables tables = BuildProgressionTables();
+        return tables;
+    }
+
     static ProgressionTables const& GetProgressionTables()
     {
-        static ProgressionTables const tables = BuildProgressionTables();
-        return tables;
+        return ProgressionTablesStorage();
     }
 
     void WarmupProgressionTables() const
     {
-        (void)GetProgressionTables();
+        ProgressionTables& tables = ProgressionTablesStorage();
+        tables = BuildProgressionTables();
+        std::size_t paid = 0;
+        for (ClassProgressionIndex const& index : tables.byClass)
+            paid += index.paidTalents.size();
+        LOG_INFO("coa", "Indexed {} paid talent entries from {} CoA talent entries", paid,
+                 AscensionCompatData::CoATalentEntries.size());
     }
 
     static ClassProgressionIndex const* ClassIndex(uint8 classId)
@@ -4250,6 +4261,8 @@ private:
     static ProgressionTables BuildProgressionTables()
     {
         ProgressionTables tables;
+        if (AscensionCompatData::CoATalentEntries.empty())
+            LOG_WARN("coa", "Built the class talent index before the CoA talent catalog was loaded");
         for (AscensionCompatData::CoASelectableFreeEntry const& entry :
              AscensionCompatData::CoASelectableFreeEntries)
             tables.selectableFreeGroupByEntry.try_emplace(entry.EntryId, entry.GroupId);

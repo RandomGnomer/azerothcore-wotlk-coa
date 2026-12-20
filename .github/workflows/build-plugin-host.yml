@@ -1,0 +1,621 @@
+name: build-plugin-host
+on:
+  push:
+    branches:
+      - claude/project-thread-le6qa9
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch of this repository to build
+      pipeline_ref:
+        description: Corfirean/coa-server-build commit of the installed release
+        default: 8e047e7fad930add36aef8baedefd63c2696bb68
+      bots_ref:
+        description: Corfirean/mod-coa-playerbots commit
+        default: 2d049cb50dd91a345bf4b20a397cdc8ac9a2cb71
+      squid_ref:
+        description: Zyth45/mod-playerbots commit
+        default: e93c5b3d4855f97abb801105de6c3a382003d8f7
+      scaling_ref:
+        description: Corfirean/mod-coa-content-scaling commit
+        default: 22fcfe25a729488ea9d6e58360eeff03b97745c0
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.branch || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 330
+    outputs:
+      squid_tag: ${{ steps.squid.outputs.squid_tag }}
+      squid_sha: ${{ steps.shas.outputs.squid_sha }}
+      core_sha: ${{ steps.shas.outputs.core_sha }}
+      bots_sha: ${{ steps.shas.outputs.bots_sha }}
+      scaling_sha: ${{ steps.shas.outputs.scaling_sha }}
+      abi_fingerprint: ${{ steps.plugin_sdk.outputs.abi_fingerprint }}
+      plugin_compiler: ${{ steps.plugin_sdk.outputs.compiler }}
+    env:
+      VSLANG: 1033
+      BOOST_ROOT: C:\local\boost_1_87_0
+      SCCACHE_CACHE_SIZE: 8G
+      SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
+    steps:
+      - name: Reuse only the exact clean core checkout on the persistent runner
+        id: cached-core
+        if: runner.environment == 'self-hosted'
+        shell: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}
+        env:
+          CORE_REF: ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $reuse = $false
+          $workspace = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE).TrimEnd('\')
+          $runnerRoot = [IO.Path]::GetFullPath($env:RUNNER_WORKSPACE).TrimEnd('\') + '\'
+          if (-not $workspace.StartsWith($runnerRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Cached checkout escaped the runner workspace.' }
+          if ($env:CORE_REF -match '^[0-9a-f]{40}$' -and (Test-Path -LiteralPath (Join-Path $workspace '.git'))) {
+            $head = & git -C $workspace rev-parse --verify HEAD 2>$null
+            if ($LASTEXITCODE -eq 0 -and $head -eq $env:CORE_REF) {
+              $origin = & git -C $workspace remote get-url origin
+              $origin = $origin.TrimEnd('/') -replace '\.git$', ''
+              if ($LASTEXITCODE -eq 0 -and $origin -eq 'https://github.com/Corfirean/azerothcore-wotlk-coa') {
+                $changes = @(& git -C $workspace status --porcelain --untracked-files=all)
+                $statusOk = $LASTEXITCODE -eq 0
+                $leftovers = @(& git -C $workspace clean -n -d -x)
+                $reuse = $statusOk -and $LASTEXITCODE -eq 0 -and $changes.Count -eq 0 -and $leftovers.Count -eq 0
+              }
+            }
+          }
+          "reuse=$($reuse.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          if ($reuse) { Write-Host "Using verified clean cached core $env:CORE_REF; no network checkout is needed." }
+      - uses: actions/checkout@v7
+        if: steps.cached-core.outputs.reuse != 'true'
+        with:
+          ref: ${{ inputs.branch || github.ref_name }}
+          fetch-depth: 1
+      - name: Toolchain pin (plugin host)
+        id: pin
+        if: true
+        shell: pwsh
+        run: |
+          $pinPath = 'tools/plugin-sdk/toolchain.json'
+          if (-not (Test-Path -LiteralPath $pinPath)) {
+            throw "Plugin host build requested, but $pinPath is missing."
+          }
+          $pin = Get-Content -LiteralPath $pinPath -Raw | ConvertFrom-Json
+          if (-not $pin.msvcToolset -or -not $pin.clVersion) {
+            throw "$pinPath must specify both msvcToolset and clVersion."
+          }
+          "toolset=$($pin.msvcToolset)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "cl=$($pin.clVersion)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Locate PowerShell 7 on the dedicated runner
+        if: runner.environment == 'self-hosted'
+        shell: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}
+        run: |
+          $locations = @((Join-Path $env:ProgramFiles 'PowerShell/7'), 'C:/tools/PowerShell/7')
+          $shell = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+          if ($shell) { $locations = @((Split-Path $shell.Source)) + $locations }
+          $directory = $locations | Where-Object { Test-Path (Join-Path $_ 'pwsh.exe') } | Select-Object -First 1
+          if (-not $directory) { throw 'Install PowerShell 7 before using this dedicated runner.' }
+          $directory | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      # Cache the fetched Boost + MySQL client so we don't re-download ~350 MB
+      # and re-run the Boost installer on every run. The Test-Path guards in
+      # "Configure OS" short-circuit the install work when these are restored.
+      - name: Cache Boost & MySQL
+        if: runner.environment != 'self-hosted'
+        uses: actions/cache@v6
+        continue-on-error: true
+        with:
+          path: |
+            C:\local\boost_1_87_0
+            C:\tools\mysql\current
+          key: winbuild-deps:boost-1.87.0:mysql-8.4.9
+      - name: Configure OS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # The windows-latest runner image already ships CMake, Visual Studio
+          # (with the native desktop workload + MSVC) and OpenSSL, so we only need to
+          # provide Boost and the MySQL client libraries. We fetch these directly
+          # instead of via chocolatey, whose pinned packages keep breaking on CI
+          # (VS detection failures and slproweb removing old OpenSSL installers).
+
+          # --- Boost 1.87.0 (msvc-14.3, 64-bit) prebuilt binaries -> C:\local\boost_1_87_0 (BOOST_ROOT) ---
+          # Go through downloads.sourceforge.net, which hands out an https mirror. The
+          # master.dl host redirects to a plain-http URL that PowerShell 7.4+ refuses to
+          # follow, and an installer we then execute shouldn't travel in the clear anyway.
+          # SourceForge sniffs the user agent: anything starting with Mozilla gets the HTML
+          # download page instead of the file, so send a non-browser one. Note this is the
+          # opposite of what the MySQL archives CDN below wants.
+          if (-not (Test-Path 'C:\local\boost_1_87_0\boost'))
+          {
+              $boostExe = Join-Path $env:RUNNER_TEMP 'boost.exe'
+              $boostUrl = 'https://downloads.sourceforge.net/project/boost/boost-binaries/' +
+                  '1.87.0/boost_1_87_0-msvc-14.3-64.exe'
+              # Mirrors drop connections often enough on a 200 MB file to be worth retrying.
+              # OperationTimeoutSeconds is the one that catches a mirror going quiet mid-transfer,
+              # which would otherwise hang the job until the 6h runner limit. Don't collapse the
+              # two into a whole-transfer budget, slow mirrors can need 15+ minutes.
+              $boostRequest = @{
+                  Uri                      = $boostUrl
+                  OutFile                  = $boostExe
+                  UserAgent                = 'azerothcore-ci'
+                  ConnectionTimeoutSeconds = 60
+                  OperationTimeoutSeconds  = 60
+              }
+              $boostAttempts = 3
+              for ($attempt = 1; $attempt -le $boostAttempts; $attempt++)
+              {
+                  try
+                  {
+                      Invoke-WebRequest @boostRequest
+                      # A mirror can answer 200 with an error page, which doesn't throw. Size-check
+                      # inside the loop so a bad payload retries onto a different mirror instead of
+                      # failing the job outright. Each attempt re-rolls the mirror.
+                      $boostMB = (Get-Item $boostExe).Length / 1MB
+                      if ($boostMB -lt 50) { throw "got $([int]$boostMB) MB, likely an HTML page." }
+                      break
+                  }
+                  catch
+                  {
+                      Write-Host "Boost download attempt $attempt failed: $($_.Exception.Message)"
+                      if ($attempt -eq $boostAttempts) { throw }
+                      Start-Sleep -Seconds 15
+                  }
+              }
+              Write-Host ("Downloaded Boost installer: {0:N1} MB" -f $boostMB)
+              $boostProc = Start-Process -FilePath $boostExe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/DIR=C:\local\boost_1_87_0' -WindowStyle Hidden -Wait -PassThru
+              if ($boostProc.ExitCode -ne 0) { throw "Boost installer failed with exit code $($boostProc.ExitCode)." }
+              # Fail fast if the installer "succeeded" but didn't lay down the expected tree,
+              # instead of surfacing a cryptic error later during CMake configuration.
+              if (-not (Test-Path 'C:\local\boost_1_87_0\boost\version.hpp')) { throw 'Boost install missing headers at C:\local\boost_1_87_0\boost.' }
+              if (-not (Test-Path 'C:\local\boost_1_87_0\lib64-msvc-14.3')) { throw 'Boost install missing prebuilt libs at C:\local\boost_1_87_0\lib64-msvc-14.3.' }
+          }
+
+          # --- MySQL 8.4 client headers + libs -> C:\tools\mysql\current (path the build expects) ---
+          if (-not (Test-Path 'C:\tools\mysql\current\lib\mysqlclient.lib'))
+          {
+              # Use the archives CDN directly (keeps every version, unlike dev.mysql.com/get which only
+              # serves the current GA). A browser user-agent is required or Oracle returns an HTML error page.
+              $mysqlZip = Join-Path $env:RUNNER_TEMP 'mysql.zip'
+              Invoke-WebRequest -Uri 'https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.9-winx64.zip' -OutFile $mysqlZip -UserAgent 'Mozilla/5.0'
+              $mysqlMB = (Get-Item $mysqlZip).Length / 1MB
+              Write-Host ("Downloaded MySQL zip: {0:N1} MB" -f $mysqlMB)
+              if ($mysqlMB -lt 50) { throw "MySQL zip download looks wrong ($([int]$mysqlMB) MB)." }
+              New-Item -ItemType Directory -Force -Path 'C:\tools\mysql' | Out-Null
+              Expand-Archive -Path $mysqlZip -DestinationPath 'C:\tools\mysql' -Force
+              if (Test-Path 'C:\tools\mysql\current') { Remove-Item -Recurse -Force 'C:\tools\mysql\current' }
+              Rename-Item 'C:\tools\mysql\mysql-8.4.9-winx64' 'C:\tools\mysql\current'
+              # Fail fast if the archive layout changed and the client import library isn't
+              # where the build expects it, rather than failing later during CMake/link.
+              if (-not (Test-Path 'C:\tools\mysql\current\lib\mysqlclient.lib')) { throw 'MySQL client import library missing at C:\tools\mysql\current\lib\mysqlclient.lib.' }
+          }
+
+          # --- OpenSSL: use the copy already installed on the runner image ---
+          $opensslRoot = @($env:OPENSSL_ROOT_DIR, 'C:\Program Files\OpenSSL', 'C:\Program Files\OpenSSL-Win64', 'C:\vcpkg\installed\x64-windows') |
+              Where-Object { $_ -and (Test-Path (Join-Path $_ 'include\openssl\opensslv.h')) } |
+              Select-Object -First 1
+          if (-not $opensslRoot)
+          {
+              throw 'No OpenSSL development install found on the runner image.'
+          }
+          "OPENSSL_ROOT_DIR=$opensslRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using OpenSSL at $opensslRoot"
+      - name: Fetch mod-coa-playerbots
+        uses: actions/checkout@v7
+        with:
+          repository: Corfirean/mod-coa-playerbots
+          ref: ${{ inputs.bots_ref || '2d049cb50dd91a345bf4b20a397cdc8ac9a2cb71' }}
+          path: _bots
+      - name: Fetch mod-coa-content-scaling
+        uses: actions/checkout@v7
+        with:
+          repository: Corfirean/mod-coa-content-scaling
+          ref: ${{ inputs.scaling_ref || '22fcfe25a729488ea9d6e58360eeff03b97745c0' }}
+          path: _scaling
+      - name: Release integration tools
+        uses: actions/checkout@v7
+        with:
+          repository: Corfirean/coa-server-build
+          ref: ${{ inputs.pipeline_ref || '8e047e7fad930add36aef8baedefd63c2696bb68' }}
+          path: _pipeline
+      - name: Enlarge the page file for the worldserver link
+        if: runner.environment != 'self-hosted'
+        shell: pwsh
+        run: ./_pipeline/scripts/enlarge-pagefile.ps1
+      - name: Resolve the SQUID release tag to an exact commit
+        id: squid
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SQUID_REF: ${{ inputs.squid_ref || 'e93c5b3d4855f97abb801105de6c3a382003d8f7' }}
+        run: ./_pipeline/scripts/resolve-squid.ps1 -Ref $env:SQUID_REF
+      - name: Fetch unchanged SQUID Playerbots
+        if: false
+        uses: actions/checkout@v7
+        with:
+          repository: Zyth45/mod-playerbots
+          ref: ${{ steps.squid.outputs.squid_sha }}
+          path: modules/mod-playerbots
+      - name: Fetch unchanged SQUID Playerbots (revision pin only for plugin host)
+        if: true
+        uses: actions/checkout@v7
+        with:
+          repository: Zyth45/mod-playerbots
+          ref: ${{ steps.squid.outputs.squid_sha }}
+          path: _squid
+      - name: Prepare pinned Dungeon Clear and reviewed validation patches
+        if: false
+        shell: pwsh
+        run: python -B _pipeline/scripts/prepare-external-modules.py --core .
+      - name: Place the modules where the core expects them
+        id: shas
+        shell: pwsh
+        env:
+          PLUGIN_HOST: true
+        run: |
+          $squidDir = if ($env:PLUGIN_HOST -eq 'true') { '_squid' } else { 'modules/mod-playerbots' }
+          "squid_sha=$(git -C $squidDir rev-parse HEAD)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "core_sha=$(git rev-parse HEAD)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "bots_sha=$(git -C _bots rev-parse HEAD)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "scaling_sha=$(git -C _scaling rev-parse HEAD)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          if ($env:PLUGIN_HOST -ne 'true') {
+            $dst = 'modules/mod-coa-playerbots'
+            New-Item -ItemType Directory -Force -Path $dst | Out-Null
+            Copy-Item -Recurse -Force '_bots/module/src' "$dst/src"
+            New-Item -ItemType Directory -Force -Path "$dst/conf" | Out-Null
+            Copy-Item -Force '_bots/module/conf/*' "$dst/conf/"
+            # Content Scaling is a module repository of its own; its TBC and WotLK content packs are modules of their own too
+            # (they sit in content-packs/ and must stand next to it in modules/).
+            robocopy '_scaling' 'modules\mod-coa-content-scaling' /E /XD .git artifacts tools /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "copying mod-coa-content-scaling failed ($LASTEXITCODE)" }
+            foreach ($pack in 'mod-coa-tbc-content', 'mod-coa-wotlk-content') {
+              robocopy "_scaling\content-packs\$pack" "modules\$pack" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+              if ($LASTEXITCODE -ge 8) { throw "copying $pack failed ($LASTEXITCODE)" }
+            }
+            $global:LASTEXITCODE = 0
+          }
+          "bots commit: $(git -C _bots rev-parse HEAD)"
+          "scaling commit: $(git -C _scaling rev-parse HEAD)"
+          "core commit: $(git rev-parse HEAD)"
+      - name: MSVC environment on hosted runners
+        if: runner.environment != 'self-hosted' && false
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: MSVC toolset of the Visual Studio 18 stable channel (plugin host on hosted runner)
+        if: runner.environment != 'self-hosted' && true
+        shell: pwsh
+        env:
+          TOOLSET: ${{ steps.pin.outputs.toolset }}
+          EXPECT_CL: ${{ steps.pin.outputs.cl }}
+        run: ./_pipeline/scripts/install-pinned-msvc.ps1 -Toolset $env:TOOLSET -ExpectedClVersion $env:EXPECT_CL -LoadEnv
+      - name: Select an installed local C++ toolchain
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        env:
+          PLUGIN_HOST: true
+          TOOLSET: ${{ steps.pin.outputs.toolset }}
+          EXPECT_CL: ${{ steps.pin.outputs.cl }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $installation = $null
+          $toolsetArg = ''
+          if ($env:PLUGIN_HOST -eq 'true') {
+            $allInstalls = @(& $vswhere -all -prerelease -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+            $discovered = @()
+            foreach ($inst in $allInstalls) {
+              $msvcRoot = Join-Path $inst 'VC/Tools/MSVC'
+              if (-not (Test-Path -LiteralPath $msvcRoot)) { continue }
+              foreach ($dir in (Get-ChildItem -LiteralPath $msvcRoot -Directory)) {
+                $cl = Join-Path $dir.FullName 'bin/Hostx64/x64/cl.exe'
+                if (Test-Path -LiteralPath $cl) {
+                  $ver = (Get-Item -LiteralPath $cl).VersionInfo.FileVersion
+                  $discovered += "$inst [$($dir.Name)] -> $ver"
+                  if (-not $installation -and $ver -eq $env:EXPECT_CL) {
+                    $installation = $inst
+                    $toolsetArg = " -vcvars_ver=$($dir.Name)"
+                  }
+                }
+              }
+            }
+            if (-not $installation) {
+              throw "No installed MSVC matches pinned cl.exe $($env:EXPECT_CL). Found: $($discovered -join '; ')"
+            }
+            $vcvars64 = Join-Path $installation 'VC/Auxiliary/Build/vcvars64.bat'
+            $vcvarsall = Join-Path $installation 'VC/Auxiliary/Build/vcvarsall.bat'
+            $devcmd = Join-Path $installation 'Common7/Tools/VsDevCmd.bat'
+            if (Test-Path -LiteralPath $vcvars64) { $call = "`"$vcvars64`"$toolsetArg" }
+            elseif (Test-Path -LiteralPath $vcvarsall) { $call = "`"$vcvarsall`" x64$toolsetArg" }
+            elseif (Test-Path -LiteralPath $devcmd) { $call = "`"$devcmd`" -arch=x64 -host_arch=x64$toolsetArg -no_logo" }
+            else { throw "The selected C++ toolchain in $installation has no developer environment script." }
+          } else {
+            $installation = & $vswhere -latest -prerelease -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if (-not $installation) { throw 'No installed Visual Studio C++ toolchain was found.' }
+            $vcvars = Join-Path $installation 'VC/Auxiliary/Build/vcvarsall.bat'
+            if (-not (Test-Path -LiteralPath $vcvars)) { throw 'The selected C++ toolchain has no vcvarsall.bat.' }
+            $call = "`"$vcvars`" x64"
+          }
+          $bootstrap = Join-Path $env:RUNNER_TEMP 'coa-msvc-environment.cmd'
+          @("@call $call >nul", '@if errorlevel 1 exit /b 1', '@set') | Set-Content -LiteralPath $bootstrap -Encoding ascii
+          $variables = & $env:ComSpec /d /c $bootstrap
+          if ($LASTEXITCODE) { throw 'Initializing the installed C++ toolchain failed.' }
+          $names = 'PATH', 'INCLUDE', 'LIB', 'LIBPATH', 'VCToolsInstallDir', 'VCToolsVersion', 'VSINSTALLDIR', 'WindowsSdkDir', 'WindowsSDKVersion', 'UniversalCRTSdkDir', 'UCRTVersion', 'VSCMD_ARG_TGT_ARCH', 'VSCMD_ARG_HOST_ARCH', 'VSCMD_VER', 'VCToolsRedistDir', 'DevEnvDir', 'Platform'
+          foreach ($line in $variables) {
+            if ($line -match '^([^=]+)=(.*)$' -and $Matches[1] -in $names) {
+              $line | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+          Write-Host "Initialized the C++ toolchain in $installation ($($toolsetArg.Trim()))"
+      - name: Locate CMake and Ninja on the dedicated runner
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $installation = & $vswhere -latest -prerelease -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $installation) { throw 'Visual Studio C++ tools were not found.' }
+          foreach ($relative in 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin', 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja') {
+            $directory = Join-Path $installation $relative
+            if (-not (Test-Path -LiteralPath $directory)) { throw "Missing build tools: $directory" }
+            $directory >> $env:GITHUB_PATH
+          }
+      - name: Select persistent build directory and restore unchanged input timestamps
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        env:
+          PLUGIN_HOST: true
+        run: |
+          $compiler = (Get-Command cl.exe).Source
+          $binaries = 'cl.exe', 'c1xx.dll', 'c2.dll', 'link.exe'
+          $hashes = $binaries | ForEach-Object { (Get-FileHash (Join-Path (Split-Path $compiler) $_) -Algorithm SHA256).Hash }
+          $identity = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($hashes -join '-')))).Substring(0, 16).ToLowerInvariant()
+          $suffix = if ($env:PLUGIN_HOST -eq 'true') { '-plugin-host' } else { '' }
+          $state = Join-Path $env:RUNNER_WORKSPACE "_coa-build-state/$identity-noPCH-Z7-deps-v3$suffix"
+          New-Item -ItemType Directory -Force -Path $state | Out-Null
+          "COA_BUILD_DIRECTORY=$state/build" >> $env:GITHUB_ENV
+          $mode = if (Test-Path (Join-Path $state 'verified.json')) { 'incremental' } else { 'cold' }
+          "COA_BUILD_MODE=$mode" >> $env:GITHUB_ENV
+          python _pipeline/scripts/persistent-build.py --root . --state "$state/inputs.json"
+          if ($LASTEXITCODE) { throw 'Persistent source identity validation failed.' }
+      - name: Set compiler cache directory before starting sccache
+        shell: pwsh
+        run: '"SCCACHE_DIR=$env:RUNNER_TEMP/sccache" | Out-File $env:GITHUB_ENV -Append -Encoding utf8'
+      - name: Install pinned sccache
+        id: sccache
+        if: runner.environment != 'self-hosted'
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@d651010b8da762cde178750d8eda7b5febfe147a # v0.0.9
+        with:
+          version: v0.10.0
+      - name: Identify compiler cache compatibility
+        id: toolchain
+        shell: pwsh
+        env:
+          PLUGIN_HOST: true
+        run: |
+          $compiler = (Get-Command cl.exe).Source
+          $suffix = if ($env:PLUGIN_HOST -eq 'true') { '-plugin-host' } else { '' }
+          $identity = (Get-Item $compiler).VersionInfo.FileVersion + '-RelWithDebInfo-Z7-noPCH-sccache0100' + $suffix
+          "identity=$identity" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Restore compiler cache
+        id: compiler-cache
+        if: runner.environment != 'self-hosted'
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: trusted-msvc-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-boost187-mysql849-${{ hashFiles('_pipeline/.github/workflows/server-binaries.yml') }}-${{ steps.shas.outputs.core_sha }}-${{ steps.shas.outputs.bots_sha }}-${{ steps.shas.outputs.scaling_sha }}-${{ steps.shas.outputs.squid_sha }}
+          restore-keys: |
+            trusted-msvc-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-boost187-mysql849-${{ hashFiles('_pipeline/.github/workflows/server-binaries.yml') }}-${{ steps.shas.outputs.core_sha }}-${{ steps.shas.outputs.bots_sha }}-${{ steps.shas.outputs.scaling_sha }}-${{ steps.shas.outputs.squid_sha }}-
+            trusted-msvc-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-boost187-mysql849-${{ hashFiles('_pipeline/.github/workflows/server-binaries.yml') }}-
+            trusted-msvc-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-boost187-mysql849-
+      - name: Configure
+        env:
+          SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
+          PLUGIN_HOST: true
+        shell: pwsh
+        run: |
+          "SCCACHE_DIR=$env:RUNNER_TEMP/sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $env:SCCACHE_DIR = "$env:RUNNER_TEMP/sccache"
+          $launcher = if ($env:RUNNER_ENVIRONMENT -ne 'self-hosted' -and (Get-Command sccache.exe -ErrorAction SilentlyContinue)) { 'sccache' } else { '' }
+          $build = if ($env:COA_BUILD_DIRECTORY) { $env:COA_BUILD_DIRECTORY } else { 'build' }
+          if (-not $launcher) { Write-Host 'Using MSVC directly; persistent Ninja outputs provide incremental builds on the dedicated runner.' }
+          $opensslArgs = @()
+          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted' -and $env:OPENSSL_ROOT_DIR -like '*vcpkg*') {
+            $opensslArgs += '-DOPENSSL_USE_STATIC_LIBS=OFF', '-ULIB_EAY*', '-USSL_EAY*', "-DOPENSSL_INCLUDE_DIR=$env:OPENSSL_ROOT_DIR/include", "-DOPENSSL_CRYPTO_LIBRARY=$env:OPENSSL_ROOT_DIR/lib/libcrypto.lib", "-DOPENSSL_SSL_LIBRARY=$env:OPENSSL_ROOT_DIR/lib/libssl.lib"
+          }
+          $pluginHostArgs = @()
+          $buildTesting = 'ON'
+          if ($env:PLUGIN_HOST -eq 'true') {
+            $hasPinnedExports = Test-Path -LiteralPath 'src/server/apps/worldserver/Plugins/coa_plugin_exports_pinned.def'
+            $hasLegacyExports = Test-Path -LiteralPath 'src/server/apps/worldserver/Plugins/coa_plugin_exports.def'
+            if (-not $hasPinnedExports -and -not $hasLegacyExports) {
+              throw 'Plugin host build requested, but neither coa_plugin_exports_pinned.def nor coa_plugin_exports.def is in core checkout.'
+            }
+            $pluginHostArgs += '-DCOA_PLUGIN_HOST=ON', '-DCMAKE_EXE_LINKER_FLAGS=/FORCE:MULTIPLE'
+            $buildTesting = 'OFF'
+          }
+          cmake -S . -B "$build" -G Ninja @opensslArgs @pluginHostArgs `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            -DCMAKE_NINJA_FORCE_RESPONSE_FILE=ON `
+            -DBUILD_TESTING=$buildTesting `
+            -DCMAKE_JOB_POOLS=link_pool=1 `
+            -DCMAKE_JOB_POOL_LINK=link_pool `
+            -DCMAKE_POLICY_DEFAULT_CMP0141=NEW `
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
+            -DCMAKE_C_COMPILER_LAUNCHER="$launcher" `
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher" `
+            -DAPPS_BUILD=all -DTOOLS_BUILD=none `
+            -DSCRIPTS=static -DMODULES=static `
+            -DUSE_COREPCH=0 -DUSE_SCRIPTPCH=0 `
+            "-DBOOST_ROOT=$env:BOOST_ROOT" `
+            -DMYSQL_INCLUDE_DIR=C:/tools/mysql/current/include `
+            -DMYSQL_LIBRARY=C:/tools/mysql/current/lib/mysqlclient.lib `
+            -DOPENSSL_ROOT_DIR="$env:OPENSSL_ROOT_DIR"
+      - name: Validate Ninja header dependency parsing for the installed MSVC language
+        shell: pwsh
+        run: |
+          $build = if ($env:COA_BUILD_DIRECTORY) { $env:COA_BUILD_DIRECTORY } else { 'build' }
+          python _pipeline/scripts/msvc-dependency-prefix.py --build "$build"
+          if ($LASTEXITCODE) { throw 'Ninja cannot safely track MSVC header dependencies.' }
+      - name: Verify generated MSVC commands can be cached
+        shell: pwsh
+        run: |
+          $build = if ($env:COA_BUILD_DIRECTORY) { $env:COA_BUILD_DIRECTORY } else { 'build' }
+          ninja -C "$build" -t compdb -x | python _pipeline/scripts/validate-msvc-cache.py
+          if ($LASTEXITCODE) { throw 'Generated compiler flags violate the cache configuration.' }
+      - name: Reset compiler cache counters
+        if: steps.sccache.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: sccache --zero-stats
+      - name: Build worldserver and authserver
+        timeout-minutes: 280
+        env:
+          SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
+          PLUGIN_HOST: true
+        shell: pwsh
+        run: |
+          $memoryGB = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB
+          $jobs = [Math]::Min(4, [Environment]::ProcessorCount)
+          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') { $jobs = 0 }
+          if ($memoryGB -lt 12) { $jobs = [Math]::Min(2, $jobs) }
+          $effectiveJobs = if ($jobs) { $jobs } else { [Environment]::ProcessorCount }
+          Write-Host "Compilation: $effectiveJobs workers, $([Environment]::ProcessorCount) logical CPUs, $([Math]::Round($memoryGB, 1)) GB RAM."
+          $budget = if ($env:COA_BUILD_MODE -eq 'incremental') { 3600 } else { 16200 }
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            if ($env:PLUGIN_HOST -eq 'true') {
+              $build = if ($env:COA_BUILD_DIRECTORY) { $env:COA_BUILD_DIRECTORY } else { 'build' }
+              cmake --build "$build" --target worldserver authserver -j $effectiveJobs
+              if ($LASTEXITCODE) { throw "Plugin host build failed with exit code $LASTEXITCODE" }
+            } else {
+              & ./_pipeline/scripts/run-core-verification.ps1 -CoreRoot . -BaseRef origin/coa-bots -Jobs $jobs -MaximumSeconds $budget -BuildDirectory $env:COA_BUILD_DIRECTORY -Stages 'build,unit'
+              if ($LASTEXITCODE) {
+                $report = Get-ChildItem .cache/verify-all -Recurse -Filter build.log | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                if ($report) { Get-Content $report.FullName -Tail 100 }
+                throw 'Source, build or unit verification failed. See windows-verification-diagnostics for the complete logs.'
+              }
+            }
+            if ($env:COA_BUILD_DIRECTORY) {
+              @{ core = (git rev-parse HEAD); verifiedAt = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json |
+                Set-Content (Join-Path (Split-Path $env:COA_BUILD_DIRECTORY) 'verified.json') -Encoding utf8
+            }
+          } finally {
+            $watch.Stop()
+            $mode = if ($env:COA_BUILD_MODE) { $env:COA_BUILD_MODE } else { 'cold' }
+            New-Item -ItemType Directory -Force -Path .cache | Out-Null
+            @{ mode = $mode; seconds = $watch.Elapsed.TotalSeconds; workers = $effectiveJobs; budgetSeconds = $budget } | ConvertTo-Json |
+              Set-Content .cache/compilation-timing.json -Encoding utf8
+            "Compilation and unit verification ($mode): $([Math]::Round($watch.Elapsed.TotalMinutes, 1)) minutes, $effectiveJobs workers." >> $env:GITHUB_STEP_SUMMARY
+          }
+      - name: Compiler cache statistics
+        if: always() && steps.sccache.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          sccache --show-stats
+          sccache --show-stats --stats-format json | Set-Content cache-statistics.json -Encoding utf8NoBOM
+          python _pipeline/scripts/cache-summary.py cache-statistics.json
+      - name: Flush compiler cache before archiving
+        if: always() && steps.sccache.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: sccache --stop-server
+      - name: Preserve reusable compiler objects even when qualification fails
+        if: always() && steps.sccache.outcome == 'success' && steps.compiler-cache.outputs.cache-primary-key != '' && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}${{ job.status != 'success' && format('-partial-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+      - name: Upload compiler cache statistics
+        if: always() && steps.sccache.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-compiler-cache-statistics
+          path: cache-statistics.json
+      - name: Upload source, compilation and unit diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-verification-diagnostics
+          path: |
+            .cache/verify-all/
+            .cache/compilation-timing.json
+          include-hidden-files: true
+          retention-days: 14
+      - name: Smoke test (binaries start and report their revision)
+        if: success()
+        shell: pwsh
+        run: |
+          $build = if ($env:COA_BUILD_DIRECTORY) { $env:COA_BUILD_DIRECTORY } else { 'build' }
+          $bin = (Get-ChildItem $build -Recurse -Filter worldserver.exe | Select-Object -First 1).DirectoryName
+          if ($env:OPENSSL_ROOT_DIR -like '*vcpkg*') {
+            Copy-Item "$env:OPENSSL_ROOT_DIR/bin/libcrypto*.dll", "$env:OPENSSL_ROOT_DIR/bin/libssl*.dll" -Destination $bin -Force
+          }
+          Write-Host "binaries in $bin"
+          Get-ChildItem $bin | Select-Object Name, Length | Format-Table -AutoSize
+          & "$bin\worldserver.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "worldserver --version exited with $LASTEXITCODE" }
+          "BIN_DIR=$bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Export and verify plugin SDK
+        id: plugin_sdk
+        if: success() && true
+        shell: pwsh
+        env:
+          EXPECT_CL: ${{ steps.pin.outputs.cl }}
+        run: |
+          $build = if ($env:COA_BUILD_DIRECTORY) { $env:COA_BUILD_DIRECTORY } else { 'build' }
+          $bin = $env:BIN_DIR
+          foreach ($dll in 'libssl-3-x64.dll', 'libcrypto-3-x64.dll') {
+            if (-not (Test-Path (Join-Path $bin $dll))) {
+              $src = Get-ChildItem -Path $env:OPENSSL_ROOT_DIR -Recurse -Filter $dll -ErrorAction SilentlyContinue | Select-Object -First 1
+              if (-not $src) { throw "$dll not found under $env:OPENSSL_ROOT_DIR" }
+              Copy-Item $src.FullName $bin -Force
+            }
+          }
+          $sdkOut = Join-Path $env:RUNNER_TEMP 'plugin-sdk'
+          python -I tools/plugin-sdk/export_sdk.py . "$build" "$sdkOut"
+          if ($LASTEXITCODE -ne 0) { throw "export_sdk.py failed with exit code $LASTEXITCODE" }
+          $coreSha = (git rev-parse HEAD).Trim()
+          python -I tools/plugin-sdk/verify_pair.py "$bin/worldserver.exe" "$sdkOut" "$bin/pair.json" --core-sha $coreSha --expect-cl $env:EXPECT_CL
+          if ($LASTEXITCODE -ne 0) { throw "verify_pair.py failed with exit code $LASTEXITCODE" }
+          $pair = Get-Content "$bin/pair.json" -Raw | ConvertFrom-Json
+          "abi_fingerprint=$($pair.abiFingerprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "compiler=$($pair.compiler)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Compress-Archive -Path "$sdkOut/*" -DestinationPath "$bin/plugin-sdk.zip" -Force
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: coa-server-binaries
+          path: |
+            ${{ env.BIN_DIR }}/worldserver.exe
+            ${{ env.BIN_DIR }}/authserver.exe
+            ${{ env.BIN_DIR }}/*.dll
+          retention-days: 14
+      - name: Upload plugin SDK and host pair
+        if: success() && true
+        uses: actions/upload-artifact@v4
+        with:
+          name: coa-plugin-sdk
+          path: |
+            ${{ env.BIN_DIR }}/plugin-sdk.zip
+            ${{ env.BIN_DIR }}/pair.json
+          retention-days: 14
+          if-no-files-found: error
+      - name: Preserve matching native symbols for startup and shutdown diagnostics
+        uses: actions/upload-artifact@v4
+        with:
+          name: coa-server-symbols
+          path: |
+            ${{ env.BIN_DIR }}/worldserver.pdb
+            ${{ env.BIN_DIR }}/authserver.pdb
+          retention-days: 14
+          if-no-files-found: error
