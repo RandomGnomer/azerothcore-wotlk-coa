@@ -564,6 +564,16 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
         return;
     }
 
+    // Gathering trackers of different types stay active together, so picking an active one in the
+    // minimap menu turns it off; recasting it would otherwise leave no way to stop that one tracker.
+    if (mover == _player && spellInfo->HasAura(SPELL_AURA_TRACK_RESOURCES) && _player->HasAura(spellInfo->Id, _player->GetGUID()))
+    {
+        _player->RemoveOwnedAura(spellInfo->Id, _player->GetGUID(), 0, AURA_REMOVE_BY_CANCEL);
+        Spell::SendCastResult(_player, clientSpellInfo, castCount, SPELL_FAILED_DONT_REPORT);
+        recvPacket.rfinish();
+        return;
+    }
+
     // auto-selection buff level base at target level (in spellInfo)
     if (spellInfo->IsPositive())
         if (Unit* target = targets.GetUnitTarget())
@@ -649,6 +659,14 @@ void WorldSession::HandleCancelAuraOpcode(WorldPacket& recvPacket)
 
     // maybe should only remove one buff when there are multiple?
     _player->RemoveOwnedAura(spellId, ObjectGuid::Empty, 0, AURA_REMOVE_BY_CANCEL);
+
+    // The minimap menu's "None" cancels only one gathering tracker; the others must stop with it.
+    if (spellInfo->HasAura(SPELL_AURA_TRACK_RESOURCES))
+        _player->RemoveAppliedAuras([](AuraApplication const* aurApp)
+        {
+            Aura const* aura = aurApp->GetBase();
+            return !aura->GetCastItemGUID() && aura->GetSpellInfo()->HasAura(SPELL_AURA_TRACK_RESOURCES);
+        });
 }
 
 void WorldSession::HandlePetCancelAuraOpcode(WorldPacket& recvPacket)
