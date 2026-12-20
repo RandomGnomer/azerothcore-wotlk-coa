@@ -32,8 +32,6 @@
 #include "WorldPacket.h"
 #include <vector>
 
-constexpr auto AH_MINIMUM_DEPOSIT = 100;
-
 AuctionHouseMgr::AuctionHouseMgr() : _auctionHouseSearcher(new AuctionHouseSearcher())
 {
     _updateIntervalTimer.SetInterval(MINUTE * IN_MILLISECONDS);
@@ -106,26 +104,23 @@ bool AuctionHouseMgr::HasAuctionsBlockingFactionChange(ObjectGuid playerGuid, ui
     return false;
 }
 
+uint32 AuctionHouseMgr::CalculateAuctionDeposit(uint32 depositPercent, uint32 sellPrice, uint32 time, uint32 count, float rate)
+{
+    float multiplier = CalculatePct(float(depositPercent), 3);
+    uint32 timeHr = (((time / 60) / 60) / 12);
+    return uint32(((multiplier * sellPrice * count / 3) * timeHr * 3) * rate);
+}
+
 uint32 AuctionHouseMgr::GetAuctionDeposit(AuctionHouseEntry const* entry, uint32 time, Item* pItem, uint32 count)
 {
     uint32 MSV = pItem->GetTemplate()->SellPrice;
-
-    if (MSV <= 0)
-        return AH_MINIMUM_DEPOSIT * sWorld->getRate(RATE_AUCTION_DEPOSIT);
-
-    float multiplier = CalculatePct(float(entry->depositPercent), 3);
-    uint32 timeHr = (((time / 60) / 60) / 12);
-    uint32 deposit = uint32(((multiplier * MSV * count / 3) * timeHr * 3) * sWorld->getRate(RATE_AUCTION_DEPOSIT));
+    uint32 deposit = CalculateAuctionDeposit(entry->depositPercent, MSV, time, count, sWorld->getRate(RATE_AUCTION_DEPOSIT));
 
     LOG_DEBUG("auctionHouse", "MSV:        {}", MSV);
     LOG_DEBUG("auctionHouse", "Items:      {}", count);
-    LOG_DEBUG("auctionHouse", "Multiplier: {}", multiplier);
     LOG_DEBUG("auctionHouse", "Deposit:    {}", deposit);
 
-    if (deposit < AH_MINIMUM_DEPOSIT * sWorld->getRate(RATE_AUCTION_DEPOSIT))
-        return AH_MINIMUM_DEPOSIT * sWorld->getRate(RATE_AUCTION_DEPOSIT);
-    else
-        return deposit;
+    return deposit;
 }
 
 //does not clear ram
