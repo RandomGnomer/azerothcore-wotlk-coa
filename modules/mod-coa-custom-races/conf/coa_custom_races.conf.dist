@@ -45,4 +45,4 @@ CoACustomRaces.DisabledRaceCatalogSha256 = ""
 #        Empty turns this off.
 #        Default: "94,98,100,103"
 ###################################################################################################
-CoACustomRaces.MaleOnlyRaceIds = "94,98,100,103"
+CoACustomRaces.MaleOnlyRaceIds = "64,94,98,100,103"
