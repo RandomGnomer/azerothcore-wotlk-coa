@@ -2,6 +2,7 @@
 #include "AscensionSpecialization.h"
 #include "Player.h"
 #include "ScriptMgr.h"
+#include "Spell.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include <array>
@@ -9,6 +10,7 @@
 namespace
 {
 constexpr std::array<uint32, 2> GhostClawSpells = {{803985, 807234}};
+constexpr uint32 GhostClawVisual = 803987;
 
 class reaper_ghost_claw_kill_reset : public PlayerScript
 {
@@ -38,9 +40,26 @@ private:
         }
     }
 };
+
+class reaper_ghost_claw_visual_cooldown : public AllSpellScript
+{
+public:
+    reaper_ghost_claw_visual_cooldown() : AllSpellScript("reaper_ghost_claw_visual_cooldown",
+        {ALLSPELLHOOK_ON_CAST}) { }
+
+    void OnSpellCast(Spell* spell, Unit* caster, SpellInfo const* info, bool) override
+    {
+        if (info->Id != GhostClawVisual || !spell->IsTriggered())
+            return;
+
+        if (Player* player = caster->ToPlayer())
+            player->SendClearCooldown(GhostClawVisual, player);
+    }
+};
 }
 
 void AddSC_AscensionReaperGhostClaw()
 {
     new reaper_ghost_claw_kill_reset();
+    new reaper_ghost_claw_visual_cooldown();
 }

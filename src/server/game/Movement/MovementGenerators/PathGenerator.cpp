@@ -728,6 +728,8 @@ void PathGenerator::BuildPointPath(float const* startPoint, float const* endPoin
             _pointPathLimit);    // maximum number of points
     }
 
+    bool const keepTruncated = _keepTruncatedPath && pointCount > 1 && pointCount >= _pointPathLimit;
+
     // Special case with start and end positions very close to each other
     if (_polyLength == 1 && pointCount == 1 && !(dtResult & DT_SLOPE_TOO_STEEP))
     {
@@ -735,7 +737,7 @@ void PathGenerator::BuildPointPath(float const* startPoint, float const* endPoin
         dtVcopy(&pathPoints[1 * VERTEX_SIZE], endPoint);
         pointCount++;
     }
-    else if (pointCount < 2 || dtStatusFailed(dtResult))
+    else if (!keepTruncated && (pointCount < 2 || dtStatusFailed(dtResult)))
     {
         // If its too steep, just return incomplete path.
         if (pointCount > 0 && dtResult & DT_SLOPE_TOO_STEEP)
@@ -767,7 +769,7 @@ void PathGenerator::BuildPointPath(float const* startPoint, float const* endPoin
         _type = PathType(_type | PATHFIND_NOPATH);
         return;
     }
-    else if (pointCount >= _pointPathLimit)
+    else if (!keepTruncated && pointCount >= _pointPathLimit)
     {
         if (_isBot)
         {
@@ -789,6 +791,12 @@ void PathGenerator::BuildPointPath(float const* startPoint, float const* endPoin
 
     // first point is always our current location - we need the next one
     SetActualEndPosition(_pathPoints[pointCount - 1]);
+
+    if (keepTruncated)
+    {
+        _type = PathType((_type & ~PATHFIND_NORMAL) | PATHFIND_INCOMPLETE);
+        return;
+    }
 
     // force the given destination, if needed
     if (_forceDestination &&

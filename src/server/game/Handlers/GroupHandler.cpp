@@ -900,10 +900,8 @@ void WorldSession::BuildPartyMemberStatsChangedPacket(Player* player, WorldPacke
         {
             if (auramask & (uint64(1) << i))
             {
-                AuraApplication const* aurApp = player->GetVisibleAura(i);
-                // CoA: auras that share one buff icon are listed once.
-                if (aurApp && Ascension::MergedAuraIcons::Resolve(*aurApp).hidden)
-                    aurApp = nullptr;
+                // CoA: auras that share one buff icon are listed once, capped raid auras not at all.
+                AuraApplication const* aurApp = Ascension::MergedAuraIcons::GetShownIcon(*player, i);
                 *data << uint32(aurApp ? aurApp->GetBase()->GetId() : 0);
                 *data << uint8(1);
             }
@@ -985,7 +983,7 @@ void WorldSession::BuildPartyMemberStatsChangedPacket(Player* player, WorldPacke
             {
                 if (auramask & (uint64(1) << i))
                 {
-                    AuraApplication const* aurApp = pet->GetVisibleAura(i);
+                    AuraApplication const* aurApp = Ascension::MergedAuraIcons::GetShownIcon(*pet, i);
                     *data << uint32(aurApp ? aurApp->GetBase()->GetId() : 0);
                     *data << uint8(aurApp ? aurApp->GetFlags() : 0);
                 }
@@ -1084,11 +1082,8 @@ void WorldSession::HandleRequestPartyMemberStatsOpcode(WorldPacket& recvData)
     data << uint64(auraMask);                               // placeholder
     for (uint8 i = 0; i < MAX_AURAS_GROUP_UPDATE; ++i)
     {
-        if (AuraApplication const* aurApp = player->GetVisibleAura(i))
+        if (AuraApplication const* aurApp = Ascension::MergedAuraIcons::GetShownIcon(*player, i))
         {
-            if (Ascension::MergedAuraIcons::Resolve(*aurApp).hidden)
-                continue;
-
             auraMask |= uint64(1) << i;
             data << uint32(aurApp->GetBase()->GetId());
             data << uint8(aurApp->GetFlags());
@@ -1125,7 +1120,7 @@ void WorldSession::HandleRequestPartyMemberStatsOpcode(WorldPacket& recvData)
     {
         for (uint8 i = 0; i < MAX_AURAS_GROUP_UPDATE; ++i)
         {
-            if (AuraApplication const* aurApp = pet->GetVisibleAura(i))
+            if (AuraApplication const* aurApp = Ascension::MergedAuraIcons::GetShownIcon(*pet, i))
             {
                 petAuraMask |= uint64(1) << i;
                 data << uint32(aurApp->GetBase()->GetId());

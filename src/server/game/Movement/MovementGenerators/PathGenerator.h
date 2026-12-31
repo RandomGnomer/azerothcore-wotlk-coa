@@ -89,6 +89,8 @@ class PathGenerator
         void SetUseStraightPath(bool useStraightPath) { _useStraightPath = useStraightPath; }
         void SetPathLengthLimit(float distance) { _pointPathLimit = std::min<uint32>(uint32(distance/SMOOTH_PATH_STEP_SIZE), MAX_POINT_PATH_LENGTH); }
         void SetUseRaycast(bool useRaycast) { _useRaycast = useRaycast; }
+        // when set, a path that fills the point limit keeps its first part as PATHFIND_INCOMPLETE instead of failing
+        void SetKeepTruncatedPath(bool keepTruncatedPath) { _keepTruncatedPath = keepTruncatedPath; }
         // Adjust per-terrain Detour traversal cost on the active query
         // filter. Persists across CalculatePath calls until overwritten.
         void SetNavTerrainCost(NavTerrain terrain, float cost)
@@ -159,6 +161,7 @@ class PathGenerator
         uint32 _pointPathLimit; // limit point path size; min(this, MAX_POINT_PATH_LENGTH)
         bool _useRaycast;       // use raycast if true for a straight line path
         bool _isBot;            // true if source is a socketless bot player
+        bool _keepTruncatedPath = false; // keep the first part of a path that fills the point limit
 
         G3D::Vector3 _startPosition;        // {x, y, z} of current location
         G3D::Vector3 _endPosition;          // {x, y, z} of the destination
