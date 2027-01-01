@@ -24,6 +24,9 @@
 #include "Spell.h"
 #include "Transport.h"
 
+// How much longer than the requested distance the walk to a distancing spot may be.
+static constexpr float MAX_DISTANCING_DETOUR = 2.0f;
+
 static bool IsMutualChase(Unit* owner, Unit* target)
 {
     if (target->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
@@ -84,15 +87,37 @@ void ChaseMovementGenerator<T>::DistanceYourself(T* owner, float distance)
     if (!i_path)
         i_path = std::make_unique<PathGenerator>(owner);
 
-    float x, y, z;
-    GetTarget()->GetNearPoint(owner, x, y, z, owner->GetBoundaryRadius(), distance, GetTarget()->GetAngle(owner));
-    if (DispatchSplineToPosition(owner, x, y, z, false, false, 0.f, false, false))
+    // A point behind a wall snaps to the navmesh beyond it or on another floor, which turns a short step
+    // back into a run through the whole dungeon (closed doors do not block the navmesh). Only take a spot
+    // that is a short walk away, out of melee range and in sight of the target; try the sides as well.
+    Unit* target = GetTarget();
+    float const awayAngle = target->GetAngle(owner);
+    float const maxPathLength = distance * MAX_DISTANCING_DETOUR;
+    float const minTargetDistance = owner->GetMeleeRange(target) + owner->GetCombatReach() + target->GetCombatReach();
+
+    for (float angleOffset : { 0.0f, float(M_PI) / 4, -float(M_PI) / 4, float(M_PI) / 2, -float(M_PI) / 2 })
     {
+        float x, y, z;
+        target->GetNearPoint(owner, x, y, z, owner->GetBoundaryRadius(), distance, awayAngle + angleOffset);
+
+        i_path->Clear();
+        if (!i_path->CalculatePath(x, y, z) || (i_path->GetPathType() & PATHFIND_NOPATH)
+            || i_path->getPathLength() > maxPathLength)
+            continue;
+
+        G3D::Vector3 const end = i_path->GetPath().back();
+        if (target->GetExactDist(end.x, end.y, end.z) <= minTargetDistance || !target->IsWithinLOS(end.x, end.y, end.z))
+            continue;
+
+        if (!DispatchSplineToPosition(owner, x, y, z, false, false, 0.f, false, false))
+            continue;
+
         m_currentMode = CHASE_MODE_DISTANCING;
         if constexpr (!std::is_same_v<T, Player>)
         {
             owner->AI()->DistancingStarted();
         }
+        return;
     }
 }
 

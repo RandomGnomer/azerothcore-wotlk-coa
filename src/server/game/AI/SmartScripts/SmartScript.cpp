@@ -763,15 +763,21 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
                     // If target is rooted we move out of melee range before casting, but not further than spell max range.
                     if (isWithinLOSInMap && isWithinMeleeRange && isRangedAttack && isTargetRooted && canCastSpell && !me->IsVehicle())
                     {
-                        failedSpellCast = true; // Mark spellcast as failed so we can retry it later
-                        probeResult = -1;
+                        bool repositioning = me->IsRooted(); // Rooted inhabit type, never move/reposition
+                        if (!repositioning)
+                        {
+                            float minDistance = std::max(meleeRange, spellMinRange) - distanceToTarget + NOMINAL_MELEE_RANGE;
+                            CAST_AI(SmartAI, me->AI())->DistanceYourself(std::min(minDistance, spellMaxRange));
+                            repositioning = !me->movespline->Finalized();
+                        }
 
-                        if (me->IsRooted()) // Rooted inhabit type, never move/reposition
+                        // With no spot nearby to step back to, cast from where we stand
+                        if (repositioning || distanceToTarget < spellMinRange)
+                        {
+                            failedSpellCast = true; // Mark spellcast as failed so we can retry it later
+                            probeResult = -1;
                             continue;
-
-                        float minDistance = std::max(meleeRange, spellMinRange) - distanceToTarget + NOMINAL_MELEE_RANGE;
-                        CAST_AI(SmartAI, me->AI())->DistanceYourself(std::min(minDistance, spellMaxRange));
-                        continue;
+                        }
                     }
 
                     if (distanceToTarget > spellMaxRange && isWithinLOSInMap)
